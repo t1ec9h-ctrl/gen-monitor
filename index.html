@@ -1133,7 +1133,7 @@ async function restoreSnapshot(id) {
 
     state = adoptState(data);
     for (const c of state.customers || []) {
-      if (c.hourlyPower) c.hourlyPower = c.hourlyPower.map(decompressHourlyRow);
+      if (c.hourlyPower) c.hourlyPower = sanitizeHourlyRows(c.hourlyPower);
     }
     delete state._lightweight;
     _lastKnownHourlyCount = (state.customers || []).reduce((n, c) => n + (c.hourlyPower || []).length, 0);
@@ -1224,7 +1224,7 @@ function restoreBackup(slot) {
     if (!confirm(`バックアップ#${slot} (${parsed.meta.savedAt}, ${parsed.meta.sizeKB}KB)を復元します。\n現在のデータは上書きされます。${warn}\n\nよろしいですか？`)) return;
     state = adoptState(data);
     for (const c of state.customers || []) {
-      if (c.hourlyPower) c.hourlyPower = c.hourlyPower.map(decompressHourlyRow);
+      if (c.hourlyPower) c.hourlyPower = sanitizeHourlyRows(c.hourlyPower);
     }
     saveState();
     toast(`バックアップ#${slot}を復元しました`, 'success');
@@ -1233,7 +1233,7 @@ function restoreBackup(slot) {
     toast('バックアップ復元失敗: ' + e.message, 'error');
   }
 }
-const VERSION = '2.4.10-hp-guard';
+const VERSION = '2.4.11-hp-sanitize';
 // 左上のバージョン表記をVERSION定数から自動反映（手動2箇所更新の同期漏れ対策 v1.89.39）
 try { const _vb = document.getElementById('appVersionBadge'); if (_vb) _vb.textContent = 'v' + VERSION; } catch (e) {}
 
@@ -1646,7 +1646,7 @@ function loadState() {
     // Migration: ensure each customer has hourlyPower array, and decompress stored rows
     for (const c of merged.customers || []) {
       if (!c.hourlyPower) c.hourlyPower = [];
-      else c.hourlyPower = c.hourlyPower.map(decompressHourlyRow);
+      else c.hourlyPower = sanitizeHourlyRows(c.hourlyPower);
     }
     // Migration: ensure calendar inspection presets exist in settings
     if (!merged.settings) merged.settings = {};
@@ -1846,7 +1846,7 @@ async function restoreSyncFileHandle() {
         // Safe to load from file
         state = adoptState(data);
         for (const c of state.customers || []) {
-          if (c.hourlyPower) c.hourlyPower = c.hourlyPower.map(decompressHourlyRow);
+          if (c.hourlyPower) c.hourlyPower = sanitizeHourlyRows(c.hourlyPower);
         }
         _lastSyncWrite = Date.now();
         _dirty = false;
@@ -1935,7 +1935,7 @@ async function reconnectSyncFile() {
     // Safe to load
     state = adoptState(data);
     for (const c of state.customers || []) {
-      if (c.hourlyPower) c.hourlyPower = c.hourlyPower.map(decompressHourlyRow);
+      if (c.hourlyPower) c.hourlyPower = sanitizeHourlyRows(c.hourlyPower);
     }
     _lastSyncWrite = Date.now();
     _dirty = false;
@@ -1994,7 +1994,7 @@ async function connectSyncFile(mode /* 'open' | 'save' */) {
         state = adoptState(data);
         // Decompress hourly rows
         for (const c of state.customers || []) {
-          if (c.hourlyPower) c.hourlyPower = c.hourlyPower.map(decompressHourlyRow);
+          if (c.hourlyPower) c.hourlyPower = sanitizeHourlyRows(c.hourlyPower);
         }
       }
     }
@@ -2176,6 +2176,10 @@ async function testFileSyncWrite() {
 // Compressed:    {"t":1745190000000,"r":445,"g":[500,200,150]}                                ~45B
 function compressHourlyRow(r) {
   const t = typeof r.ts === 'string' ? new Date(r.ts).getTime() : r.ts;
+  // NaN/nullはJSONでnullになり、次のロードで1970年として化ける (v2.4.11)。
+  // ここまで来る行はsanitize済みのはずだが、最後の砦として検疫マークを付け
+  // sanitizeHourlyRowsで確実に落とす。
+  if (t == null || isNaN(t)) return { t: -1, r: r.kW, g: r.gens || [] };
   return { t, r: r.kW, g: r.gens || [] };
 }
 function decompressHourlyRow(c) {
@@ -2188,6 +2192,32 @@ function decompressHourlyRow(c) {
     gens,
     genKW: gens.reduce((s, v) => s + v, 0),
   };
+}
+
+// 受電行の展開＋検疫 (v2.4.11)。日時が壊れた行（t:null→1970年、NaN、
+// 2000年以前）が混ざるとグラフの軸が1970年まで引き伸ばされ「表示されない」
+// ように見える（本人環境で実発生）。時刻を失った行は復元不能なので、
+// 展開時に除外して件数を通知する。全ロード入口（localStorage・同期ファイル・
+// バックアップ・スナップショット・JSON取込）がここを通る。
+const HP_MIN_TS = Date.parse('2000-01-01T00:00:00Z');
+let _droppedBadHourly = 0;
+let _droppedBadHourlyToasted = false;
+function sanitizeHourlyRows(rows) {
+  const out = [];
+  for (const raw of rows || []) {
+    let r;
+    try { r = decompressHourlyRow(raw); } catch (e) { _droppedBadHourly++; continue; }
+    const t = typeof r.ts === 'string' ? Date.parse(r.ts) : r.ts;
+    if (t == null || isNaN(t) || t < HP_MIN_TS) { _droppedBadHourly++; continue; }
+    out.push(r);
+  }
+  if (_droppedBadHourly > 0 && !_droppedBadHourlyToasted) {
+    _droppedBadHourlyToasted = true;
+    setTimeout(() => {
+      safeCall(() => toast(`日時が壊れた受電データ ${_droppedBadHourly.toLocaleString()} 件を除外しました（グラフが1970年まで伸びる原因）。次の保存で自動的に片付きます`, 'warning', 10000), null);
+    }, 1500);
+  }
+  return out;
 }
 
 // Prune hourlyPower data older than N years to keep storage bounded.
@@ -10818,6 +10848,9 @@ const CHANGELOG = [
     '点検サイクルカタログをリポジトリから撤去（社内配布物のため公開しない。カタログのインポート機能はそのまま）',
     'スキップした過去枠の行が表の中で「今日」の位置に流れていたのを修正（ズレ適用のうえ、通過済みは過去日として推定）',
     '次回点検シミュレーションが繰り上げ後の実施位置を基準にするように（素の格子で1枠ズレていたのを修正）',
+  ]},
+  { v: '2.4.11', items: [
+    '受電グラフの時間軸が1970年まで伸びて何も表示されなくなる問題を修正。日時情報が壊れた受電データ行（過去の保存で日時が失われた行）が原因で、読み込み時に自動検出して除外し、件数をお知らせします。除外は次の保存で確定し、以降は正常な期間だけでグラフが描かれます',
   ]},
   { v: '2.4.10', items: [
     '受電データが読み込まれていない状態（起動直後で「再接続」を押す前）で受電CSVを取り込むと、「取り込みました」と表示されるのにどこにも保存されず、タブを閉じると消えていたのを修正。この状態では取り込み・全削除を中止し、取込画面にも警告を表示して、先に再接続するよう案内します',
