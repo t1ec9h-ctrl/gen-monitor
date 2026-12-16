@@ -1233,7 +1233,7 @@ function restoreBackup(slot) {
     toast('バックアップ復元失敗: ' + e.message, 'error');
   }
 }
-const VERSION = '2.4.8-heatmap-tools';
+const VERSION = '2.4.10-hp-guard';
 // 左上のバージョン表記をVERSION定数から自動反映（手動2箇所更新の同期漏れ対策 v1.89.39）
 try { const _vb = document.getElementById('appVersionBadge'); if (_vb) _vb.textContent = 'v' + VERSION; } catch (e) {}
 
@@ -10819,6 +10819,12 @@ const CHANGELOG = [
     'スキップした過去枠の行が表の中で「今日」の位置に流れていたのを修正（ズレ適用のうえ、通過済みは過去日として推定）',
     '次回点検シミュレーションが繰り上げ後の実施位置を基準にするように（素の格子で1枠ズレていたのを修正）',
   ]},
+  { v: '2.4.10', items: [
+    '受電データが読み込まれていない状態（起動直後で「再接続」を押す前）で受電CSVを取り込むと、「取り込みました」と表示されるのにどこにも保存されず、タブを閉じると消えていたのを修正。この状態では取り込み・全削除を中止し、取込画面にも警告を表示して、先に再接続するよう案内します',
+  ]},
+  { v: '2.4.9', items: [
+    '点検サイクルの「表で確認」が、交互実施（B1/B2）を設定した機種などで短く途切れていたのを修正しました。周期の長さを全種別（初回到達・以後の周期を含む）から正しく算出し、中身の展開もスケジュール予測と同じ計算に統一。交互のリセット規則（C/D実施後はB1に戻る等）、初回到達が独自のオーバーホール系、OH後確認点検（行に「OH後」表示）まで、実際の予測どおりの周期表が出ます',
+  ]},
   { v: '2.4.8', items: [
     '月別稼働ヒートマップの印刷で、計算対象外の年度も薄くせずしっかり表示するようにしました（画面では従来どおり淡色で区別します）',
     'ヒートマップに「表をコピー」（年度×月の稼働時間をExcel用タブ区切りで）と「画像でコピー」（PNG）を追加しました。計算対象外の年度は行ラベルに（計算対象外）と付きます',
@@ -14584,6 +14590,11 @@ function openHourlyPowerModal(customerId) {
         <button class="btn btn-ghost btn-sm" onclick="closeModal()">×</button>
       </div>
       <div class="p-6 space-y-4">
+        ${state._lightweight && _syncFileHandle ? `
+        <div class="hairline rounded p-3" style="background:#FEE2E2; color:#991B1B;">
+          <div class="font-semibold text-sm">⚠ 受電データが読み込まれていません</div>
+          <div class="text-[12px] mt-1">この状態で取り込むと保存されず消えてしまうため、取り込みを止めています。画面上部の「再接続」を押してから、もう一度開いてください。</div>
+        </div>` : ''}
         <!-- フォーマット説明 -->
         <div class="hairline rounded p-4" style="background: var(--surface-2);">
           <div class="font-semibold text-sm mb-2">📋 貼り付けフォーマット</div>
@@ -14679,6 +14690,14 @@ function parseAndPreviewHourly(customerId) {
 }
 
 function commitHourlyPower(customerId) {
+  // 受電データ未読込（軽量キャッシュ起動・再接続前）のまま取り込むと、
+  // localStorageは軽量版のみ・同期ファイルへの保存も中止されるため、
+  // 「取り込みました」と出るのにタブを閉じた時点で消える (v2.4.10で実証)。
+  // 入口で止めて再接続を案内する。
+  if (state._lightweight && _syncFileHandle) {
+    toast('⚠ 受電データが読み込まれていないため取り込みを中止しました。画面上部の「再接続」を押してから、もう一度取り込んでください（今取り込んでも保存されず消えてしまいます）', 'error', 10000);
+    return;
+  }
   if (!_hpParsedRows || _hpParsedRows.length === 0) {
     toast('解析されたデータがありません', 'error'); return;
   }
@@ -14748,6 +14767,10 @@ function commitHourlyPower(customerId) {
 }
 
 function clearAllHourlyPower(customerId) {
+  if (state._lightweight && _syncFileHandle) {
+    toast('⚠ 受電データが読み込まれていないため削除できません。先に「再接続」してください', 'error');
+    return;
+  }
   if (!confirm('この顧客の受電データをすべて削除します。よろしいですか？')) return;
   const c = state.customers.find(x=>x.id===customerId);
   c.hourlyPower = [];
@@ -16721,55 +16744,62 @@ function registerPastedCycle() {
 // 「運転時間×種別に○」の行列で1周期分を可視化する。
 function cycleMatrixHTML(cycle, boxId) {
   if (!cycle) return '<div class="text-xs text-[color:var(--ink-muted)]">サイクル未設定</div>';
+  // 1周期の長さ (v2.4.9で修正): 従来はintervalの最大×2だったため、
+  // firstAt/recurEvery型（中間整備・OHが独自周期の実機系）でinterval持ちが
+  // 基準点検だけだと 2,000×2=4,000h で切れていた（交互実施設定時に発覚）。
+  // interval・firstAt・recurEveryの全候補から最大を取り、交互実施は
+  // 全メンバーが最低1回ずつ出る長さを保証する。
   let period;
   if (Array.isArray(cycle.explicit) && cycle.explicit.length) {
     period = cycle.explicitPeriod || cycle.explicit[cycle.explicit.length - 1].hours;
   } else {
-    const ivs = (cycle.types || []).map(t => t.interval).filter(n => n > 0);
-    period = ivs.length ? Math.max(...ivs) : 0;
-    if (cycle.alternating && cycle.alternating.types && cycle.alternating.types.length) period *= 2; // B1/B2両方を見せる
+    const cand = [];
+    for (const t of (cycle.types || [])) {
+      if (t.postOverhaul) continue;   // OH後点検は親に追従するので周期の基準にしない
+      for (const v of [t.interval, t.firstAt, t.recurEvery]) {
+        if (v != null && v > 0) cand.push(v);
+      }
+    }
+    period = cand.length ? Math.max(...cand) : 0;
+    const alt0 = cycle.alternating;
+    if (alt0 && alt0.base && Array.isArray(alt0.types) && alt0.types.length) {
+      const bd = (cycle.types || []).find(t => t.type === alt0.base);
+      const need = bd && bd.interval > 0 ? bd.interval * alt0.types.length : 0;
+      if (need > period) period = need;
+    }
   }
   if (!period) return '<div class="text-xs text-[color:var(--ink-muted)]">周期が設定されていません</div>';
   period = Math.min(period, 200000);
-  // simulateCycleは貼り付け解析用でカタログ形式のalternatingを展開しないため、
-  // 表示用に自前で展開する（最大間隔優先＋交互実施は基準種別の出現順に交代）。
+  // 展開は本家の予測エンジンに任せる (v2.4.9): 自前展開はfirstAt/recurEvery・
+  // OH後点検・交互のリセット規則(resetAfter)を再現できておらず、
+  // スケジュール表と食い違う表が出ていた。一時カタログキーに登録した
+  // 疑似ユニットで generateMilestones → resolveAlternating を通す。
   const sim = (() => {
-    if (Array.isArray(cycle.explicit) && cycle.explicit.length) {
-      return cycle.explicit.filter(e => e.hours <= period).map(e => ({ hours: e.hours, type: e.type }));
+    const KEY = '__matrixPreview__';
+    const prev = state.inspectionCycles[KEY];
+    state.inspectionCycles[KEY] = cycle;
+    try {
+      const pseudo = { maker: KEY, inspectionHistory: [], scheduleOverrides: {}, calendarInspections: [] };
+      let ms = safeCall(() => generateMilestones(pseudo, 0, period), []) || [];
+      ms = safeCall(() => resolveAlternating(KEY, ms, []), ms) || ms;
+      return ms.map(m => ({ hours: m.hours, type: m.type, post: !!m.postOverhaul, poGap: m.poGap, isInitial: !!m.isInitial }));
+    } finally {
+      if (prev === undefined) delete state.inspectionCycles[KEY];
+      else state.inspectionCycles[KEY] = prev;
     }
-    const st = cycle.step || 2000;
-    const out = [];
-    const alt = cycle.alternating;
-    let altIdx = 0;
-    for (let hh = st; hh <= period; hh += st) {
-      let winner = null, wIv = 0;
-      for (const t of (cycle.types || [])) {
-        if (t.interval > 0 && hh % t.interval === 0 && t.interval > wIv) { winner = t.type; wIv = t.interval; }
-      }
-      if (!winner) continue;
-      if (alt && alt.base && winner === alt.base && (alt.types || []).length) {
-        winner = alt.types[altIdx % alt.types.length];
-        altIdx++;
-      }
-      out.push({ hours: hh, type: winner });
-    }
-    const ini = parseFloat(cycle.initial);
-    if (!isNaN(ini) && ini > 0 && (!out.length || ini < out[0].hours)) {
-      out.unshift({ hours: ini, type: cycle.initialType || '初回' });
-    }
-    return out;
   })();
   if (!sim.length) return '<div class="text-xs text-[color:var(--ink-muted)]">表示できる点検がありません</div>';
   const cols = [];
   for (const r of sim) if (!cols.includes(r.type)) cols.push(r.type);
   const ivOf = (t) => {
-    const def = (cycle.types || []).find(x => x.type === t);
-    if (def) return def.interval;
-    if (cycle.alternating && (cycle.alternating.types || []).includes(t)) {
-      const bd = (cycle.types || []).find(x => x.type === cycle.alternating.base);
-      return bd ? bd.interval * 2 : null;
+    let def = (cycle.types || []).find(x => x.type === t);
+    if (!def && cycle.alternating && (cycle.alternating.types || []).includes(t)) {
+      def = (cycle.types || []).find(x => x.type === cycle.alternating.base);
     }
-    return null;
+    if (!def) return null;
+    if (def.postOverhaul) return `OH後+${fmtHours(def.interval || 1000)}`;
+    const v = def.recurEvery != null ? def.recurEvery : def.interval;
+    return v > 0 ? fmtHours(v) + 'h' : null;
   };
   return `
     <div id="${boxId || 'cycleMatrixBox'}" style="background:#FFFFFF; padding:8px;">
@@ -16778,7 +16808,7 @@ function cycleMatrixHTML(cycle, boxId) {
           <thead>
             <tr class="font-mono text-[10px] text-[color:var(--ink-muted)]">
               <th class="py-1 px-2 text-right hairline-b" style="white-space:nowrap;">間隔 →</th>
-              ${cols.map(t => `<th class="py-1 px-2 text-center hairline-b" style="white-space:nowrap;">${ivOf(t) ? fmtHours(ivOf(t)) + 'h' : '—'}</th>`).join('')}
+              ${cols.map(t => `<th class="py-1 px-2 text-center hairline-b" style="white-space:nowrap;">${ivOf(t) || '—'}</th>`).join('')}
             </tr>
             <tr>
               <th class="py-1 px-2 text-right hairline-b" style="white-space:nowrap;">運転時間＼種別</th>
@@ -16788,7 +16818,7 @@ function cycleMatrixHTML(cycle, boxId) {
           <tbody>
             ${sim.map(r => `
               <tr class="hairline-b">
-                <td class="py-1 px-2 text-right font-mono" style="white-space:nowrap;">${fmtHours(r.hours)}</td>
+                <td class="py-1 px-2 text-right font-mono" style="white-space:nowrap;">${fmtHours(r.hours)}${r.post ? '<span class="text-[9px] text-[color:var(--ink-muted)] ml-1">OH後</span>' : (r.isInitial ? '<span class="text-[9px] text-[color:var(--ink-muted)] ml-1">初回</span>' : '')}</td>
                 ${cols.map(t => `<td class="py-1 px-2 text-center" style="${t === r.type ? 'color:var(--red); font-weight:700;' : ''}">${t === r.type ? '○' : ''}</td>`).join('')}
               </tr>`).join('')}
           </tbody>
