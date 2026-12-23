@@ -1233,7 +1233,7 @@ function restoreBackup(slot) {
     toast('バックアップ復元失敗: ' + e.message, 'error');
   }
 }
-const VERSION = '2.5.3-beyond-contract';
+const VERSION = '2.5.4-startup-prompt';
 // 左上のバージョン表記をVERSION定数から自動反映（手動2箇所更新の同期漏れ対策 v1.89.39）
 try { const _vb = document.getElementById('appVersionBadge'); if (_vb) _vb.textContent = 'v' + VERSION; } catch (e) {}
 
@@ -1867,6 +1867,76 @@ async function restoreSyncFileHandle() {
 
 // User-triggered reconnect: re-grants permission and reloads file content.
 // Must be called from a click handler so the browser allows requestPermission.
+// 起動時の保存状態チェック (v2.5.4):
+// ①権限切れ（受電データ未読込）はバナーだけでは見落とされ、気づかず操作して
+//   取込が保存されない事故が実発生（v2.4.10） — 最初にポップアップで再接続を促す。
+// ②同期未設定でデータを持っている人には、初回だけバックアップ（ファイル同期）の
+//   設定へ流す案内を出す。
+let _startupSyncPromptShown = false;
+async function maybeShowStartupSyncPrompt() {
+  if (_startupSyncPromptShown) return;
+  _startupSyncPromptShown = true;
+  // ① 再接続が必要（同期ファイルあり・権限切れで軽量キャッシュ起動）
+  if (_syncFileHandle && state._lightweight) {
+    let perm = 'prompt';
+    try { perm = await _syncFileHandle.queryPermission({ mode: 'readwrite' }); } catch (e) {}
+    if (perm !== 'granted') {
+      openModal(`
+        <div class="modal" style="max-width: 460px;">
+          <div class="px-6 py-5 hairline-b" style="background:#FEE2E2;">
+            <div class="section-title" style="color:#991B1B;">RECONNECT REQUIRED</div>
+            <h2 class="font-display font-bold text-xl mt-1" style="color:#991B1B;">⚠ 再接続が必要です</h2>
+          </div>
+          <div class="px-6 py-5 text-sm" style="line-height:1.9;">
+            同期ファイル <span class="font-mono text-xs">${escapeHtml(_syncFileHandle.name)}</span> へのアクセス許可がリセットされています（ブラウザ再起動後の仕様です）。<br>
+            いま画面に出ているのは顧客・ユニット情報のみで、<strong>受電データは読み込まれておらず、保存も止まっています</strong>。<br>
+            「再接続」を押すと復元され、保存も再開します。
+          </div>
+          <div class="px-6 py-4 hairline-t flex gap-2 justify-end">
+            <button class="btn" onclick="closeModal()">あとで（画面上部から再接続できます）</button>
+            <button class="btn btn-sm" style="background:#DC2626; color:#FFF; border-color:#DC2626;" onclick="reconnectFromStartupModal()">🔓 再接続する</button>
+          </div>
+        </div>
+      `);
+      return;
+    }
+  }
+  // ② 同期未設定・データあり・初回のみ: バックアップ設定への案内
+  let introDone = null;
+  try { introDone = localStorage.getItem('gbw_sync_intro_done'); } catch (e) {}
+  const hasData = (state.customers || []).some(c => (c.units || []).length > 0);
+  if (!_syncFileHandle && hasData && !introDone) {
+    openModal(`
+      <div class="modal" style="max-width: 460px;">
+        <div class="px-6 py-5 hairline-b">
+          <div class="section-title">DATA PROTECTION</div>
+          <h2 class="font-display font-bold text-xl mt-1">データの保存先について</h2>
+        </div>
+        <div class="px-6 py-5 text-sm" style="line-height:1.9;">
+          いまデータは<strong>このパソコンのこのブラウザだけ</strong>に保存されています。キャッシュの削除やPCの故障で失われる状態です。<br><br>
+          「データ管理」で<strong>同期ファイル</strong>を設定すると、操作のたびにファイルへ自動保存され、バックアップとPC間の引き継ぎに使えます。設定は1分で終わります。
+        </div>
+        <div class="px-6 py-4 hairline-t flex gap-2 justify-end">
+          <button class="btn" onclick="dismissSyncIntro(false)">今はしない</button>
+          <button class="btn btn-accent" onclick="dismissSyncIntro(true)">データ管理を開く</button>
+        </div>
+      </div>
+    `);
+  }
+}
+
+async function reconnectFromStartupModal() {
+  await reconnectSyncFile();
+  // 成功すると_lightweightが消える。失敗時はトーストが出てモーダルは残す
+  if (!state._lightweight) closeModal();
+}
+
+function dismissSyncIntro(goToData) {
+  try { localStorage.setItem('gbw_sync_intro_done', '1'); } catch (e) {}
+  closeModal();
+  if (goToData) showPage('data');
+}
+
 async function reconnectSyncFile() {
   if (!_syncFileHandle) {
     toast('同期ファイルが設定されていません', 'error');
@@ -10785,6 +10855,10 @@ const CHANGELOG = [
     '点検サイクルカタログをリポジトリから撤去（社内配布物のため公開しない。カタログのインポート機能はそのまま）',
     'スキップした過去枠の行が表の中で「今日」の位置に流れていたのを修正（ズレ適用のうえ、通過済みは過去日として推定）',
     '次回点検シミュレーションが繰り上げ後の実施位置を基準にするように（素の格子で1枠ズレていたのを修正）',
+  ]},
+  { v: '2.5.4', items: [
+    '同期ファイルの再接続が必要なとき（ブラウザ再起動後など）、起動直後にポップアップでお知らせして、その場で再接続できるようにしました。画面上部のバナーに気づかないまま操作して、取り込みが保存されない事故を防ぎます',
+    'ファイル同期をまだ設定していない方がデータを持っている場合、初回だけ「データの保存先について」の案内を表示し、データ管理のバックアップ設定へ進めるようにしました（「今はしない」を選べば再表示されません）',
   ]},
   { v: '2.5.3', items: [
     '契約の延長を検討するときのために、スケジュール表に「終了後も表示」を追加しました（契約終了が設定されている号機のみ表示・既定OFF）。ONにすると契約終了より先の点検が淡色の「延長時」行として、契約終了の帯の下に並びます。延長した場合にどの点検（OH等）が来るかが一目で分かります。OFFに戻せば従来どおり契約終了までの表示です',
@@ -19745,6 +19819,8 @@ restoreSyncFileHandle().then((loadedFromFile) => {
   } else if (_syncFileHandle && currentPage === 'data') {
     showPage('data');
   }
+  // 保存状態のポップアップ（再接続の催促／初回のバックアップ案内, v2.5.4）
+  setTimeout(() => safeCall(() => maybeShowStartupSyncPrompt(), null), 400);
 });
 
 // Warn the user if they try to close the tab with unsaved changes
