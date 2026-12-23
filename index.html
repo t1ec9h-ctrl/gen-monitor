@@ -1233,7 +1233,7 @@ function restoreBackup(slot) {
     toast('バックアップ復元失敗: ' + e.message, 'error');
   }
 }
-const VERSION = '2.5.1-plan-grid';
+const VERSION = '2.5.2-cal-separate';
 // 左上のバージョン表記をVERSION定数から自動反映（手動2箇所更新の同期漏れ対策 v1.89.39）
 try { const _vb = document.getElementById('appVersionBadge'); if (_vb) _vb.textContent = 'v' + VERSION; } catch (e) {}
 
@@ -4060,7 +4060,27 @@ function computeUnitPlanUncached(customer, unit, opts = {}) {
 // Used for things like 保安検査, 年次オイル交換, etc — items that need to happen
 // based on calendar time regardless of how many hours the engine has run.
 
+// 次の「実施すべき」期日 (v2.5.2): 理論期日から「今回は不要」(skipped)の回を
+// 飛ばして返す。一点ゲート方式 — ダッシュボード集計・カード・印刷など
+// 全消費箇所がこの関数経由なので、ここで飛ばせば全画面が揃う。
 function nextCalendarInspectionDue(ci) {
+  let due = _nextCalendarDueRaw(ci);
+  if (!due) return null;
+  let guard = 0;
+  const iv = ci.mode === 'annual'
+    ? Math.max(12, Math.round((ci.intervalMonths || 12) / 12) * 12)
+    : (ci.intervalMonths || 12);
+  while (due && guard < 200) {
+    const ov = (ci.slotOverrides || {})[toISODate(due)];
+    if (!ov || ov.status !== 'skipped') return due;
+    if (ci.intervalMonths === 0) return null;   // 不定期をskip→次は手動設定待ち
+    const nx = new Date(due); nx.setMonth(nx.getMonth() + iv);
+    due = nx; guard++;
+  }
+  return due;
+}
+
+function _nextCalendarDueRaw(ci) {
   if (!ci) return null;
   // 項目ごとの非表示 (v2.1.0): 非表示の項目は期日を返さない。ダッシュボードの
   // 集計・近づいている点検・一覧・印刷・カードはすべて「期日なし」を除外する
@@ -7777,9 +7797,6 @@ function renderUnitDetail(root) {
           <label class="text-[11px] font-mono text-[color:var(--ink-muted)] tracking-wider flex items-center gap-1" style="cursor:pointer;" data-tip="ONのとき、確定した契約終了期日が予測範囲より先にあれば、終了までの点検を範囲を超えて表示します。印刷を短くまとめたいときはOFFにすると予測範囲どおりに切れます">
             <input type="checkbox" ${state.settings.horizonToContract !== false ? 'checked' : ''} onchange="toggleHorizonContract(this.checked)">契約終了まで
           </label>
-          <label class="text-[11px] font-mono text-[color:var(--ink-muted)] tracking-wider flex items-center gap-1" style="cursor:pointer;" data-tip="巡回点検など経過時間ベース点検の実施記録行を、この表に出すかをまとめて切り替えます（記録は消えません）">
-            <input type="checkbox" ${state.settings.showCalInSchedule !== false ? 'checked' : ''} onchange="toggleCalInSchedule(this.checked)">経過時間ベース
-          </label>
           <button class="btn btn-sm" onclick="openPlanModal('${c.id}','${u.id}')">予定登録</button>
           <button class="btn btn-sm no-print" onclick="copyScheduleTsv()" data-tip="表をタブ区切りでコピーします。Excelにそのまま貼り付けて加工できます">表をコピー</button>
           <button class="btn btn-sm no-print" onclick="copyElementImage('schedTable', 'schedule')" data-tip="表を画像（PNG）としてクリップボードにコピーします。提案資料にそのまま貼り付けできます">画像でコピー</button>
@@ -7924,13 +7941,24 @@ function renderUnitDetail(root) {
                   <th class="py-2">次回</th>
                   <th class="py-2 text-right">残日数</th>
                   <th class="py-2">備考</th>
+                  <th class="py-2" style="width: 56px;"></th>
                 </tr>
               </thead>
               <tbody>
                 ${items.map(ci => {
-                  const due = nextCalendarInspectionDue(ci);
+                  const due = nextCalendarInspectionDue(ci);   // 「不要」の回は飛ばし済み
+                  const dueKey = due ? toISODate(due) : null;
+                  const ovNext = dueKey ? ((ci.slotOverrides || {})[dueKey] || null) : null;
+                  const dispDue = (ovNext && ovNext.status === 'scheduled' && ovNext.date) ? new Date(ovNext.date) : due;
+                  const skippedN = (() => {   // 次回より前で「不要」にした未実施の回数
+                    let n = 0;
+                    for (const [k, ov] of Object.entries(ci.slotOverrides || {})) {
+                      if (ov && ov.status === 'skipped' && (!ci.lastDate || k > ci.lastDate) && (!dueKey || k < dueKey)) n++;
+                    }
+                    return n;
+                  })();
                   const status = calendarInspectionStatus(ci);
-                  const daysUntil = due ? Math.floor((due.getTime() - Date.now()) / (24*3600*1000)) : null;
+                  const daysUntil = dispDue ? Math.floor((dispDue.getTime() - Date.now()) / (24*3600*1000)) : null;
                   const statusColor = status === 'overdue' ? 'var(--red)' : status === 'due-soon' ? 'var(--amber)' : 'var(--ink-muted)';
                   const statusLabel = status === 'overdue' ? '期限超過' : status === 'due-soon' ? '期限間近' : status === 'ok' ? 'OK' : '未実施';
                   return `
@@ -7940,7 +7968,7 @@ function renderUnitDetail(root) {
                         ? `毎年${ci.anchorMonth || 4}月${Math.round((ci.intervalMonths || 12) / 12) > 1 ? `(${Math.round((ci.intervalMonths || 12) / 12)}年毎)` : ''}`
                         : (ci.intervalMonths >= 24 ? `${Math.round(ci.intervalMonths / 12)}年` : `${ci.intervalMonths}ヶ月`)}</td>
                       <td class="py-2 font-mono text-xs">${ci.lastDate || (ci.mode === 'next' && ci.nextDate ? '<span class="text-[color:var(--ink-muted)]">予定登録</span>' : '<span class="text-[color:var(--ink-muted)]">未実施</span>')}</td>
-                      <td class="py-2 font-mono text-xs">${due ? fmtDate(due) : '—'}</td>
+                      <td class="py-2 font-mono text-xs">${dispDue ? fmtDate(dispDue) : '—'}${ovNext && ovNext.status === 'scheduled' ? '<span class="chip ml-1" style="font-size:9px; background:#DBEAFE; color:#1E40AF;">予定確定</span>' : ''}${skippedN > 0 ? `<div class="text-[10px] text-[color:var(--ink-muted)]"><s>不要 ${skippedN}回</s>（<a href="javascript:void(0)" onclick="undoLastCalSkip('${c.id}','${u.id}','${ci.id}')">戻す</a>）</div>` : ''}</td>
                       <td class="py-2 text-right">
                         <span class="font-mono text-xs" style="color: ${statusColor}; font-weight: 600;">
                           ${daysUntil != null ? (daysUntil < 0 ? `${Math.abs(daysUntil)}日超過` : `あと${daysUntil}日`) : '—'}
@@ -7948,6 +7976,7 @@ function renderUnitDetail(root) {
                         <span class="chip ml-1" style="font-size: 10px; color: ${statusColor};">${statusLabel}</span>
                       </td>
                       <td class="py-2 text-xs text-[color:var(--ink-muted)]">${escapeHtml(ci.note || '')}</td>
+                      <td class="py-2 no-print">${dueKey ? `<button class="btn btn-ghost btn-xs" onclick="openCalDueActionModal('${c.id}','${u.id}','${ci.id}','${dueKey}','${toISODate(dispDue)}')" title="この回の操作（実施を記録・予定日を設定・今回は不要）">操作</button>` : ''}</td>
                     </tr>
                   `;
                 }).join('')}
@@ -8677,7 +8706,8 @@ function _calDueCtx(customerId, unitId, ciId) {
 
 function _calDueRerender(c, u) {
   saveState();
-  renderScheduleTable(c, u, computeUnitPlan(c, u));
+  // v2.5.2: 期日・操作は「経過時間ベース点検」カード側に移ったため全体を再描画
+  reRenderPreservingScroll('unit-detail');
 }
 
 function clearCalDueOverride(customerId, unitId, ciId, dueKey) {
@@ -8690,6 +8720,20 @@ function clearCalDueOverride(customerId, unitId, ciId, dueKey) {
 
 // 期日行の操作を1画面に集約 (v2.3.1): 3ボタンが操作列からはみ出し
 // 「不要」の存在に気付けなかった本人指摘への対応。promptも廃止し入力欄に。
+// 「不要」にした直近の回を1件戻す (v2.5.2、カードの「戻す」リンク)
+function undoLastCalSkip(customerId, unitId, ciId) {
+  const { c, u, ci } = _calDueCtx(customerId, unitId, ciId);
+  if (!ci || !ci.slotOverrides) return;
+  const keys = Object.keys(ci.slotOverrides)
+    .filter(k => ci.slotOverrides[k] && ci.slotOverrides[k].status === 'skipped')
+    .sort();
+  const last = keys[keys.length - 1];
+  if (!last) return;
+  delete ci.slotOverrides[last];
+  _calDueRerender(c, u);
+  toast(`${fmtDate(last)} の回を期日表示に戻しました`, 'success');
+}
+
 function openCalDueActionModal(customerId, unitId, ciId, dueKey, dispDate) {
   const { ci } = _calDueCtx(customerId, unitId, ciId);
   if (!ci) return;
@@ -8781,57 +8825,6 @@ function saveCalDueDate(customerId, unitId, ciId, dueKey) {
 }
 
 // 予定行の操作モーダル (v2.3.2): 実施を記録／削除の2ボタンが折り返して
-// 2行になるため、期日行と同じ「操作」1ボタン方式に統一。
-function openPlanActionModal(customerId, unitId, planId) {
-  const c = state.customers.find(x => x.id === customerId);
-  const u = c && c.units.find(x => x.id === unitId);
-  const p = u && (u.inspectionPlanned || []).find(x => x.id === planId);
-  if (!p) return;
-  openModal(`
-    <div class="modal" style="max-width: 460px;">
-      <div class="px-6 py-5 hairline-b">
-        <div class="section-title">PLANNED INSPECTION</div>
-        <h2 class="font-display font-bold text-lg mt-1">${p.nominalHours != null ? fmtHours(p.nominalHours) + 'h ' : ''}${inspTypeLabel(p.type)} の予定</h2>
-        <div class="text-xs text-[color:var(--ink-muted)] mt-1 font-mono">${fmtDate(p.date)}${p.atHours != null ? `　実施時 ${fmtHours(p.atHours)}h` : ''}${p.note ? `<div class="mt-1 font-sans">${escapeHtml(p.note)}</div>` : ''}</div>
-      </div>
-      <div class="px-6 py-4 flex flex-col gap-4">
-        <div class="hairline rounded p-3">
-          <div class="font-semibold text-sm mb-1">実施を記録する</div>
-          <div class="text-[11px] text-[color:var(--ink-muted)] mb-2">予定の内容（日付・累積h・種別・通常位置）が入った状態で記録画面を開きます。保存するとこの予定は実施済みとして自動削除されます</div>
-          <button class="btn btn-accent btn-sm" onclick="closeModal(); openInspectionModal('${customerId}','${unitId}',null,'${planId}')">記録画面を開く</button>
-        </div>
-        <div class="hairline rounded p-3">
-          <div class="font-semibold text-sm mb-1">予定を削除する</div>
-          <div class="text-[11px] text-[color:var(--ink-muted)] mb-2">日程が変わった場合は、削除してから「予定登録」で登録し直してください</div>
-          <button class="btn btn-sm btn-danger" onclick="closeModal(); deletePlan('${customerId}','${unitId}','${planId}')">削除する</button>
-        </div>
-      </div>
-      <div class="px-6 py-4 hairline-t flex gap-2 justify-end">
-        <button class="btn" onclick="closeModal()">閉じる</button>
-      </div>
-    </div>
-  `);
-}
-
-function toggleCalInSchedule(on) {
-  state.settings.showCalInSchedule = !!on;
-  saveState();
-  const c = state.customers.find(x=>x.id===currentCustomerId);
-  const u = c && c.units.find(x=>x.id===currentUnitId);
-  if (!c || !u) return;
-  renderScheduleTable(c, u, computeUnitPlan(c, u));
-}
-
-// 期日まとめ行の展開/折りたたみ (v2.4.0) — 保存しないUI状態
-function toggleCalDueExpand(unitId, ciId) {
-  window._calDueExpand = window._calDueExpand || {};
-  const k = unitId + ':' + ciId;
-  window._calDueExpand[k] = !window._calDueExpand[k];
-  const c = state.customers.find(x => x.id === currentCustomerId);
-  const u = c && c.units.find(x => x.id === unitId);
-  if (c && u) renderScheduleTable(c, u, computeUnitPlan(c, u));
-}
-
 function toggleCalInHistory(customerId, unitId, on) {
   state.settings.showCalInHistory = !!on;
   saveState();
@@ -9053,77 +9046,10 @@ function renderScheduleTable(c, u, plan) {
       date: ceDate, source: 'contract-end', contractReason: ce.reason, contractInfo: ce });
   }
 
-  // 経過時間ベース点検（巡回など）の記録行の一括表示切替 (v2.2.0)。
-  // 2ヶ月ごとの巡回が積もると本命のA/B点検が埋もれるため、既定ONのまま
-  // ワンクリックで消せるようにする。記録自体は履歴に残り続ける。
-  if (state.settings.showCalInSchedule === false) {
-    rows = rows.filter(r => !r.calRecord);
-  }
-
-  // 経過時間ベース点検の今後の期日行 (v2.2.1): 巡回・保安検査などの次回以降を
-  // 表に並べる（本人指摘: 実施記録しか出ず「現在以降」が見えなかった）。
-  // 地平線は時間ベース予測と同じ考え方 — 「契約終了まで」ONで確定契約終了日が
-  // あればそこまで、なければ予測範囲(年)まで。ヘッダーの「経過時間ベース」
-  // チェックで記録行とまとめてオンオフできる。
-  if (state.settings.showCalInSchedule !== false) {
-    const _pyrsCal = state.settings.predictionYears || 5;
-    let calHorizon = addDays(new Date(), _pyrsCal * 365);
-    if (state.settings.horizonToContract !== false) {
-      // 生のu.contractEndDateだけ見ると「◯◯h点検の実施をもって終了」型
-      // （reason=inspection）や時間条件の契約が拾えず、予測範囲で切れて
-      // しまう（v2.2.2で実発生）。計算済みのplan.contractEnd.byを正とする。
-      // ONのときは契約終了日に完全連動（v2.3.1）: 予測範囲が短くても
-      // 終了まで伸ばし、予測範囲が長くても終了で止める。時間ベース予測が
-      // 契約期日を超える点検を出さないのと同じ扱い。
-      const _ceRaw = (plan.contractEnd && plan.contractEnd.by) ? plan.contractEnd.by
-        : (u.contractEndDate && !u.contractEndDateIsTarget ? u.contractEndDate : null);
-      const _ce = _ceRaw ? new Date(_ceRaw) : null;
-      if (_ce && !isNaN(_ce)) calHorizon = _ce;
-    }
-    for (const ci of (u.calendarInspections || [])) {
-      if (ci.hidden) continue;
-      // まず地平線までの全期日を集める
-      const allDues = [];
-      let due = nextCalendarInspectionDue(ci);
-      let guard = 0;
-      const iv = ci.mode === 'annual'
-        ? Math.max(12, Math.round((ci.intervalMonths || 12) / 12) * 12)
-        : (ci.intervalMonths || 12);
-      const irregularCal = ci.intervalMonths === 0;   // 不定期は次回1件のみ (v2.4.2)
-      while (due && due <= calHorizon && guard < 200) {
-        const dueKey = toISODate(due);
-        const ov = (ci.slotOverrides || {})[dueKey] || null;
-        allDues.push({ dueKey, ov, theoretical: new Date(due),
-          date: new Date(ov && ov.status === 'scheduled' && ov.date ? ov.date : due) });
-        if (irregularCal) break;
-        const nx = new Date(due); nx.setMonth(nx.getMonth() + iv);
-        due = nx; guard++;
-      }
-      if (!allDues.length) continue;
-      // 既定は直近1回＋操作済みの回のみ表示し、残りをまとめ行に畳む (v2.4.0)。
-      // 巡回2ヶ月×契約終了まで だと数十行になり本命のA/B点検が埋もれるため。
-      const expKey = u.id + ':' + ci.id;
-      const expanded = !!(window._calDueExpand && window._calDueExpand[expKey]);
-      let plainShown = 0, hiddenN = 0, lastShownDate = allDues[0].date;
-      for (const d of allDues) {
-        const show = expanded || d.ov || plainShown < 1;
-        if (show) {
-          if (!d.ov) plainShown++;
-          if (d.date > lastShownDate) lastShownDate = d.date;
-          rows.push({ type: 'CAL_DUE', hours: null, nominalHours: null, date: new Date(d.date),
-            source: 'calendar-due', calRecord: true, calName: ci.name, calId: ci.id, calTarget: ci.target || '',
-            calDueKey: d.dueKey, calOv: d.ov, calTheoretical: d.theoretical });
-        } else hiddenN++;
-      }
-      if (hiddenN > 0 || expanded) {
-        const untilD = allDues[allDues.length - 1].date;
-        rows.push({ type: 'CAL_MORE', hours: null, nominalHours: null,
-          date: new Date((expanded ? untilD : lastShownDate).getTime() + 30000),
-          source: 'calendar-more', calRecord: true, calName: ci.name, calId: ci.id,
-          calExpanded: expanded, calMoreCount: hiddenN, calIv: iv, calUntil: untilD });
-      }
-    }
-  }
+  // 経過時間ベース点検はスケジュール表から完全分離 (v2.5.2)。
+  // 巡回などの実施記録・期日はエンジン点検の表に混ぜず、
+  // 「経過時間ベース点検」カード側で期日・操作を扱う（本人方針）。
+  rows = rows.filter(r => !r.calRecord);
 
   // 「契約終了まで」OFFで予測を範囲で切っているとき、最終点検行の直後に終了帯が
   // 並ぶと「もうすぐ契約終了」に見えて驚く。範囲より先にある帯の手前に省略行を
@@ -9332,47 +9258,6 @@ function renderScheduleTable(c, u, plan) {
                 <td colspan="8" class="text-[11px]" style="color:var(--ink-muted);">
                   〜 予測範囲（${r.gapYears}年）より先の点検は省略しています。契約終了までの点検を見るときは「契約終了まで」をONにしてください 〜
                 </td>
-              </tr>`;
-          }
-          if (r.source === 'calendar-more') {
-            return dividerRow + `
-              <tr style="background: var(--surface-2); cursor: pointer;" onclick="toggleCalDueExpand('${u.id}','${r.calId}')" title="${r.calExpanded ? '直近のみの表示に戻します' : 'この項目の以降の期日をすべて表示します'}">
-                <td></td>
-                <td colspan="9" class="text-[11px] py-1.5" style="color: var(--ink-muted);">
-                  ${r.calExpanded
-                    ? `▲ ${escapeHtml(r.calName)} を直近のみの表示に戻す`
-                    : `▽ ${escapeHtml(r.calName)}：以降 ${r.calIv}ヶ月ごとに あと${r.calMoreCount}回（〜${fmtDate(r.calUntil)}）— クリックで表示`}
-                </td>
-              </tr>`;
-          }
-          if (r.source === 'calendar-due') {
-            const dcal = daysBetween(now, r.date);
-            const isSkippedCal = r.calOv && r.calOv.status === 'skipped';
-            const isSchedCal = r.calOv && r.calOv.status === 'scheduled';
-            const nameHtml = `<span class="text-xs font-semibold" ${isSkippedCal ? 'style="text-decoration: line-through; opacity:.55;"' : ''}>${escapeHtml(r.calName)}</span>${r.calTarget ? `<span class="chip ml-1" style="font-size:9px;">${escapeHtml(r.calTarget)}</span>` : ''}<div class="text-[10px] text-[color:var(--ink-muted)]">経過時間ベース${isSkippedCal && r.calOv.note ? ` — ${escapeHtml(r.calOv.note)}` : ''}</div>`;
-            const dateHtml = isSchedCal
-              ? `${fmtDate(r.date)}<div class="text-[10px] text-[color:var(--ink-muted)]"><s>期日 ${fmtDate(r.calTheoretical)}</s></div>`
-              : fmtDate(r.date);
-            const statusHtml2 = isSkippedCal
-              ? `<span class="tag" style="background:#F3F4F6; color:#6B7280;">今回は不要</span>`
-              : isSchedCal
-                ? `<span class="tag" style="background:#DBEAFE; color:#1E40AF;">予定確定</span>`
-                : (r.date < now ? `<span class="tag status-danger">${Math.abs(dcal)}日超過</span>` : `<span class="tag">あと${dcal}日</span>`);
-            const btns = isSkippedCal
-              ? `<button class="btn btn-ghost btn-xs" onclick="clearCalDueOverride('${c.id}','${u.id}','${r.calId}','${r.calDueKey}')" title="この回を期日表示に戻します">戻す</button>`
-              : `<button class="btn btn-ghost btn-xs" onclick="openCalDueActionModal('${c.id}','${u.id}','${r.calId}','${r.calDueKey}','${toISODate(r.date)}')" title="この回の操作（実施を記録・予定日を設定・今回は不要）">操作</button>`;
-            return dividerRow + `
-              <tr style="background: var(--surface-2);${isSkippedCal ? ' opacity:.75;' : ''}">
-                <td class="font-mono text-xs text-[color:var(--ink-muted)]">${String(++_rowNo).padStart(2,'0')}</td>
-                <td class="text-right font-mono text-xs text-[color:var(--ink-muted)]">—</td>
-                <td>${nameHtml}</td>
-                <td class="text-right font-mono text-xs text-[color:var(--ink-muted)]">—</td>
-                <td class="text-right font-mono text-xs text-[color:var(--ink-muted)]">—</td>
-                <td class="text-right font-mono text-xs text-[color:var(--ink-muted)]">—</td>
-                <td class="text-right font-mono text-xs" ${isSkippedCal ? 'style="text-decoration: line-through; opacity:.55;"' : ''}>${dateHtml}</td>
-                <td>${statusHtml2}</td>
-                <td class="text-[10px] text-[color:var(--ink-muted)]" style="white-space:nowrap;">期日</td>
-                <td style="white-space:nowrap;">${btns}</td>
               </tr>`;
           }
           if (r.source === 'contract-target') {
@@ -10873,6 +10758,10 @@ const CHANGELOG = [
     '点検サイクルカタログをリポジトリから撤去（社内配布物のため公開しない。カタログのインポート機能はそのまま）',
     'スキップした過去枠の行が表の中で「今日」の位置に流れていたのを修正（ズレ適用のうえ、通過済みは過去日として推定）',
     '次回点検シミュレーションが繰り上げ後の実施位置を基準にするように（素の格子で1枠ズレていたのを修正）',
+  ]},
+  { v: '2.5.2', items: [
+    '経過時間ベース点検（巡回点検など）を点検スケジュール表から完全に分離しました。エンジン点検の表には混ざらず、期日の確認と回ごとの操作（実施を記録・予定日を設定・今回は不要）は「経過時間ベース点検」カードの「操作」から行います',
+    '「今回は不要」にした回は、カードとダッシュボードの次回期日が自動的にその次の回へ進むようになりました（カードに「不要◯回（戻す）」の表示が付きます）。「予定日を設定」した回は確定日＋「予定確定」で表示されます',
   ]},
   { v: '2.5.1', items: [
     '将来の稼働計画の入力を、実績と同じ表形式に変更しました。今年から2年先までの月別グリッドに、Tabキーで移動しながら連続入力できます（1月300、2月0、3月500…のような計画が一気に入ります）。空白にすると削除、0は停止予定（赤表示）、入力済みは青表示。右端に年間計画の合計が出ます',
