@@ -1233,7 +1233,7 @@ function restoreBackup(slot) {
     toast('バックアップ復元失敗: ' + e.message, 'error');
   }
 }
-const VERSION = '2.5.0-op-plan';
+const VERSION = '2.5.1-plan-grid';
 // 左上のバージョン表記をVERSION定数から自動反映（手動2箇所更新の同期漏れ対策 v1.89.39）
 try { const _vb = document.getElementById('appVersionBadge'); if (_vb) _vb.textContent = 'v' + VERSION; } catch (e) {}
 
@@ -10874,6 +10874,9 @@ const CHANGELOG = [
     'スキップした過去枠の行が表の中で「今日」の位置に流れていたのを修正（ズレ適用のうえ、通過済みは過去日として推定）',
     '次回点検シミュレーションが繰り上げ後の実施位置を基準にするように（素の格子で1枠ズレていたのを修正）',
   ]},
+  { v: '2.5.1', items: [
+    '将来の稼働計画の入力を、実績と同じ表形式に変更しました。今年から2年先までの月別グリッドに、Tabキーで移動しながら連続入力できます（1月300、2月0、3月500…のような計画が一気に入ります）。空白にすると削除、0は停止予定（赤表示）、入力済みは青表示。右端に年間計画の合計が出ます',
+  ]},
   { v: '2.5.0', items: [
     '将来の稼働を手動の計画で予測できるようになりました。月次稼働データの編集画面に「将来の稼働計画」を追加：年月と計画稼働時間（h/月）を入力すると、その月は過去実績の平均ではなく計画値で点検時期を計算します。0hにすれば停止予定の月として扱われ、その間は時間が進みません。3/6/12ヶ月分の一括設定も可能。入力のない月は従来どおり過去実績ベースです',
   ]},
@@ -13678,42 +13681,53 @@ function openMonthlyModal(customerId, unitId) {
           <div class="text-[11px] text-[color:var(--ink-muted)] mt-2">※ 空白にすると削除。稼働 0h の月と、データなしの月は別扱い（0hは停止月としてカウント、空白は未入力扱いで予測から除外）。</div>
         </div>
 
-        <!-- 将来の稼働計画 (v2.5.0): 過去平均でなく手動の計画で予測したい月 -->
+        <!-- 将来の稼働計画 (v2.5.0, v2.5.1でグリッド化): 実績と同じ連続入力 -->
         <div class="hairline rounded p-4" style="background: var(--surface-2);">
           <div class="section-title mb-1">OPERATION PLAN</div>
           <div class="font-semibold text-sm mb-1">将来の稼働計画（任意）</div>
-          <div class="text-[11px] text-[color:var(--ink-muted)] mb-3">入力した月は、過去実績の平均ではなくこの値で点検時期を予測します。0h＝停止予定の月。入力のない月は従来どおり過去実績の平均です。</div>
+          <div class="text-[11px] text-[color:var(--ink-muted)] mb-3">入力した月は、過去実績の平均ではなくこの値で点検時期を予測します。0＝停止予定の月。空白の月は従来どおり過去実績の平均。実績の表と同じく、Tabキーで次のセルへ移動しながら連続入力できます。</div>
           ${(() => {
-            const plans = [...(u.plannedOperation || [])].sort((a, b) => a.yearMonth.localeCompare(b.yearMonth));
-            return plans.length ? `
-            <div class="flex gap-2 flex-wrap mb-3">
-              ${plans.map((p, i) => `
-                <span class="chip font-mono" style="display:inline-flex; align-items:center; gap:6px; padding: 4px 8px; ${p.hours === 0 ? 'background:#FEE2E2; color:#991B1B;' : 'background:#DBEAFE; color:#1E40AF;'}">
-                  ${p.yearMonth}　${fmtHours(p.hours)}h${p.hours === 0 ? '（停止）' : ''}
-                  <a href="javascript:void(0)" onclick="deletePlannedOp('${customerId}','${unitId}','${p.yearMonth}')" title="この月の計画を削除" style="opacity:.6;">×</a>
-                </span>`).join('')}
-            </div>` : '';
+            const nowD = new Date();
+            const curYM = `${nowD.getFullYear()}-${String(nowD.getMonth() + 1).padStart(2, '0')}`;
+            const plLookup = {};
+            for (const r of (u.plannedOperation || [])) plLookup[r.yearMonth] = r.hours;
+            const plYears = [nowD.getFullYear(), nowD.getFullYear() + 1, nowD.getFullYear() + 2];
+            const extra = Object.keys(plLookup).map(ym => parseInt(ym.split('-')[0], 10)).filter(y => y > plYears[plYears.length - 1]);
+            for (const y of [...new Set(extra)].sort()) plYears.push(y);
+            return `
+            <div style="overflow-x: auto;">
+              <table class="data-table" style="min-width: 700px;">
+                <thead>
+                  <tr>
+                    <th style="width: 60px;">年</th>
+                    ${['1月','2月','3月','4月','5月','6月','7月','8月','9月','10月','11月','12月'].map(m=>`<th class="text-center" style="padding: 8px 4px; font-size: 10px;">${m}</th>`).join('')}
+                    <th class="text-right" style="padding: 8px 6px; font-size: 10px;">年間計画</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${plYears.map(y => {
+                    let total = 0; let anyCell = false;
+                    const cells = [];
+                    for (let m = 1; m <= 12; m++) {
+                      const ym = `${y}-${String(m).padStart(2,'0')}`;
+                      const past = ym < curYM;
+                      const v = plLookup[ym];
+                      if (v != null && !past) total += v;
+                      if (!past) anyCell = true;
+                      cells.push(past
+                        ? `<td style="padding: 2px;"><input class="input input-mono" style="text-align: right; padding: 5px 6px; font-size: 12px; border-radius: 2px; opacity:.35;" disabled title="過去の月は上の実績表へ"></td>`
+                        : `<td style="padding: 2px;"><input class="input input-mono pl_cell" style="text-align: right; padding: 5px 6px; font-size: 12px; border-radius: 2px;${v === 0 ? ' background:#FEE2E2;' : (v != null ? ' background:#DBEAFE;' : '')}" type="number" min="0" step="10" data-ym="${ym}" value="${v != null ? v : ''}" onblur="savePlannedCell('${customerId}','${unitId}', this)" onkeydown="if(event.key==='Enter'){this.blur();}"></td>`);
+                    }
+                    return `<tr>
+                      <td class="font-mono font-semibold text-sm">${y}</td>
+                      ${cells.join('')}
+                      <td class="text-right font-mono text-xs text-[color:var(--ink-muted)]" id="pl_total_${y}">${total > 0 ? fmtHours(total) : '—'}</td>
+                    </tr>`;
+                  }).join('')}
+                </tbody>
+              </table>
+            </div>`;
           })()}
-          <div class="flex items-end gap-2 flex-wrap">
-            <div>
-              <div class="text-[10px] text-[color:var(--ink-muted)] mb-0.5">年月</div>
-              <input id="pl_ym" class="input input-mono" type="month" style="height: 34px; font-size: 12px;">
-            </div>
-            <div>
-              <div class="text-[10px] text-[color:var(--ink-muted)] mb-0.5">計画稼働 (h/月)</div>
-              <input id="pl_hours" class="input input-mono" type="number" min="0" step="10" style="width: 110px; height: 34px;" placeholder="300">
-            </div>
-            <div>
-              <div class="text-[10px] text-[color:var(--ink-muted)] mb-0.5">繰り返し</div>
-              <select id="pl_rep" class="select" style="height: 34px; font-size: 12px;">
-                <option value="1">この月のみ</option>
-                <option value="3">3ヶ月分</option>
-                <option value="6">6ヶ月分</option>
-                <option value="12">12ヶ月分</option>
-              </select>
-            </div>
-            <button class="btn btn-accent btn-sm" onclick="addPlannedOp('${customerId}','${unitId}')">追加</button>
-          </div>
         </div>
 
       </div>
@@ -13726,37 +13740,35 @@ function openMonthlyModal(customerId, unitId) {
   `);
 }
 
-// 将来の稼働計画の追加・削除 (v2.5.0)
-function addPlannedOp(customerId, unitId) {
+// 将来の稼働計画のセル保存 (v2.5.1でグリッド化 — 実績表と同じ連続入力)
+function savePlannedCell(customerId, unitId, input) {
   const c = state.customers.find(x => x.id === customerId);
   const u = c && c.units.find(x => x.id === unitId);
   if (!u) return;
-  const ym = (document.getElementById('pl_ym') || {}).value;
-  const hv = parseFloat((document.getElementById('pl_hours') || {}).value);
-  const rep = parseInt((document.getElementById('pl_rep') || {}).value, 10) || 1;
-  if (!ym || !/^\d{4}-\d{2}$/.test(ym)) { toast('年月を選択してください', 'error'); return; }
-  if (isNaN(hv) || hv < 0) { toast('計画稼働時間（0以上）を入力してください', 'error'); return; }
-  if (hv > 744) { toast('1ヶ月は最大744時間です', 'error'); return; }
+  const ym = input.dataset.ym;
+  const raw = input.value.trim();
   u.plannedOperation = u.plannedOperation || [];
-  const [y0, m0] = ym.split('-').map(Number);
-  for (let k = 0; k < rep; k++) {
-    const d = new Date(y0, m0 - 1 + k, 1);
-    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-    const ex = u.plannedOperation.find(x => x.yearMonth === key);
-    if (ex) ex.hours = hv; else u.plannedOperation.push({ yearMonth: key, hours: hv });
+  if (raw === '') {
+    u.plannedOperation = u.plannedOperation.filter(x => x.yearMonth !== ym);
+    input.style.background = '';
+  } else {
+    const hours = parseFloat(raw);
+    if (isNaN(hours) || hours < 0) { toast('数値を入力', 'error'); input.value = ''; return; }
+    if (hours > 744) { toast('1ヶ月は最大744時間です', 'error'); input.value = ''; return; }
+    const existing = u.plannedOperation.find(x => x.yearMonth === ym);
+    if (existing) existing.hours = hours;
+    else u.plannedOperation.push({ yearMonth: ym, hours });
+    input.style.background = hours === 0 ? '#FEE2E2' : '#DBEAFE';
   }
   saveState();
-  openMonthlyModal(customerId, unitId);
-  toast(`計画を設定しました（${ym}から${rep}ヶ月・月${fmtHours(hv)}h）。点検予測に反映されます`, 'success');
-}
-
-function deletePlannedOp(customerId, unitId, ym) {
-  const c = state.customers.find(x => x.id === customerId);
-  const u = c && c.units.find(x => x.id === unitId);
-  if (!u || !u.plannedOperation) return;
-  u.plannedOperation = u.plannedOperation.filter(x => x.yearMonth !== ym);
-  saveState();
-  openMonthlyModal(customerId, unitId);
+  // 年間計画の合計をインライン更新
+  const year = ym.split('-')[0];
+  let total = 0;
+  for (const r of u.plannedOperation) {
+    if (r.yearMonth.startsWith(year + '-')) total += r.hours;
+  }
+  const totalEl = document.getElementById(`pl_total_${year}`);
+  if (totalEl) totalEl.textContent = total > 0 ? fmtHours(total) : '—';
 }
 
 // Save a single grid cell on blur
