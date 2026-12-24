@@ -967,6 +967,14 @@ details.collapsible > div { padding: 16px; border: 1px solid var(--border); bord
 // ============================================================
 
 const STORAGE_KEY = 'gbw_gen_monitor_v1';
+// 受電行検疫の状態 (v2.4.11)。宣言は必ずここ＝起動時の `let state = loadState()` より
+// 前に置くこと: loadState→adoptState→sanitizeHourlyRows がこれらを参照するため、
+// 下の方で宣言すると宣言前アクセス(TDZ)で起動ロードが落ち、defaultState（空）に
+// フォールバックしてしまう（v2.4.11〜v2.5.4で実発生 — 権限が残っていれば同期
+// ファイルの自動読込で隠れ、権限切れ時は_lightweightごと消えて再接続案内が出ない）。
+const HP_MIN_TS = Date.parse('2000-01-01T00:00:00Z');
+let _droppedBadHourly = 0;
+let _droppedBadHourlyToasted = false;
 const BACKUP_KEY_PREFIX = 'gbw_gen_monitor_backup_';
 
 // ============================================================
@@ -1233,7 +1241,7 @@ function restoreBackup(slot) {
     toast('バックアップ復元失敗: ' + e.message, 'error');
   }
 }
-const VERSION = '2.5.4-startup-prompt';
+const VERSION = '2.5.5-boot-fix';
 // 左上のバージョン表記をVERSION定数から自動反映（手動2箇所更新の同期漏れ対策 v1.89.39）
 try { const _vb = document.getElementById('appVersionBadge'); if (_vb) _vb.textContent = 'v' + VERSION; } catch (e) {}
 
@@ -2269,9 +2277,6 @@ function decompressHourlyRow(c) {
 // ように見える（本人環境で実発生）。時刻を失った行は復元不能なので、
 // 展開時に除外して件数を通知する。全ロード入口（localStorage・同期ファイル・
 // バックアップ・スナップショット・JSON取込）がここを通る。
-const HP_MIN_TS = Date.parse('2000-01-01T00:00:00Z');
-let _droppedBadHourly = 0;
-let _droppedBadHourlyToasted = false;
 function sanitizeHourlyRows(rows) {
   const out = [];
   for (const raw of rows || []) {
@@ -10855,6 +10860,9 @@ const CHANGELOG = [
     '点検サイクルカタログをリポジトリから撤去（社内配布物のため公開しない。カタログのインポート機能はそのまま）',
     'スキップした過去枠の行が表の中で「今日」の位置に流れていたのを修正（ズレ適用のうえ、通過済みは過去日として推定）',
     '次回点検シミュレーションが繰り上げ後の実施位置を基準にするように（素の格子で1枠ズレていたのを修正）',
+  ]},
+  { v: '2.5.5', items: [
+    '起動時の読み込みが内部エラーで失敗し、空の状態で立ち上がることがあった問題を修正しました（v2.4.11以降）。同期ファイルの権限が残っている場合は自動読込で隠れていましたが、権限が切れていると「再接続が必要」のポップアップやバナーが出ない原因になっていました。今回の修正で、権限切れ時に再接続ポップアップが正しく表示されます',
   ]},
   { v: '2.5.4', items: [
     '同期ファイルの再接続が必要なとき（ブラウザ再起動後など）、起動直後にポップアップでお知らせして、その場で再接続できるようにしました。画面上部のバナーに気づかないまま操作して、取り込みが保存されない事故を防ぎます',
